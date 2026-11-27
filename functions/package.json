@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
+    "@napi-rs/canvas": "^0.1.100",
     "@nhost/nhost-js": "^3.3.0",
     "unpdf": "^1.8.1",
     "zod": "^4.6.5"

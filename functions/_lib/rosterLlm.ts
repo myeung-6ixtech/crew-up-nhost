@@ -19,7 +19,8 @@ const MAX_OUTPUT_TOKENS = 4_096;
 
 export type RosterLlmInput =
   | { kind: 'text'; text: string }
-  | { kind: 'file'; mimeType: string; bytes: Buffer };
+  | { kind: 'file'; mimeType: string; bytes: Buffer }
+  | { kind: 'images'; images: { mimeType: 'image/png'; bytes: Buffer }[] };
 
 export interface RosterLlmResult {
   extraction: RosterExtraction;
@@ -76,6 +77,15 @@ function todayLine(): string {
 function openRouterContent(input: RosterLlmInput) {
   if (input.kind === 'text') {
     return `${todayLine()}\n--- ROSTER TEXT ---\n${input.text}`;
+  }
+  if (input.kind === 'images') {
+    return [
+      { type: 'text', text: `${todayLine()}\nExtract the duties from these roster page images, in page order.` },
+      ...input.images.map((image) => ({
+        type: 'image_url',
+        image_url: { url: `data:${image.mimeType};base64,${image.bytes.toString('base64')}` },
+      })),
+    ];
   }
   const data = input.bytes.toString('base64');
   if (input.mimeType === 'application/pdf') {

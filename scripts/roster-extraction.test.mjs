@@ -5,7 +5,7 @@ const { redactRosterText } = await import('../functions/_lib/rosterRedact.ts');
 const { validateExtraction, layoversFromExtraction, tripsFromExtraction } = await import(
   '../functions/_lib/rosterSchema.ts'
 );
-const { extractPdfText } = await import('../functions/_lib/rosterPdf.ts');
+const { extractPdfText, extractPdfPageImages, encodeRgbaPng } = await import('../functions/_lib/rosterPdf.ts');
 const { extractRosterDuties } = await import('../functions/_lib/rosterLlm.ts');
 
 /** Minimal one-page PDF with one text row per entry, top to bottom. */
@@ -573,4 +573,52 @@ test('a hotel on a flight row loses only the hotel; people still lose the whole 
   assert.equal(lines[4], '[redacted]');
   assert.equal(redactedLines, 5);
   assert.doesNotMatch(text, /Park Plaza|Marriott|TAN|123456/);
+});
+
+test('a page image is a png of the rendered page', async () => {
+  const images = await extractPdfPageImages(
+    pdfWithRows(['03OCT SQ322 SIN 2330 LHR 0615']),
+    2,
+  );
+  assert.equal(images.length, 1);
+  assert.equal(images[0].subarray(0, 4).toString('hex'), '89504e47');
+});
+
+test('rgba pixels encode as a png', () => {
+  const png = encodeRgbaPng({
+    data: Uint8Array.of(255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 0, 0, 0, 255),
+    width: 2,
+    height: 2,
+  });
+  assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+});
+
+test('openrouter sends roster page images in order', async (t) => {
+  process.env.ROSTER_LLM_PROVIDER = 'openrouter';
+  process.env.OPENROUTER_API_KEY = 'or-test';
+  process.env.ROSTER_LLM_MODELS = 'vision/free-photo:free';
+  let content;
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    content = JSON.parse(init.body).messages[1].content;
+    return new Response(
+      JSON.stringify({
+        model: 'vision/free-photo:free',
+        choices: [{ message: { content: JSON.stringify({ home_base: null, duties: [leg({})], warnings: [] }) } }],
+      }),
+      { status: 200 },
+    );
+  });
+
+  await extractRosterDuties({
+    kind: 'images',
+    images: [
+      { mimeType: 'image/png', bytes: Buffer.from('page-1') },
+      { mimeType: 'image/png', bytes: Buffer.from('page-2') },
+    ],
+  });
+
+  assert.equal(content[0].type, 'text');
+  assert.match(content[0].text, /page images/);
+  assert.equal(content[1].image_url.url, `data:image/png;base64,${Buffer.from('page-1').toString('base64')}`);
+  assert.equal(content[2].image_url.url, `data:image/png;base64,${Buffer.from('page-2').toString('base64')}`);
 });
