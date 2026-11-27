@@ -87,7 +87,7 @@ Rules:
 8. Set confidence below 0.8 for anything read from an unclear or ambiguous layout.
 9. If the roster does not print the year, use the year that puts the duty nearest to today's date, which is given with the roster.`;
 
-export const PARSER_VERSION = 'gemini-roster-v1';
+export const PARSER_VERSION = 'openrouter-roster-v2';
 
 const FLIGHT_NUMBER = /^[A-Z0-9]{2}\d{1,4}[A-Z]?$/;
 const AIRPORT = /^[A-Z]{3,4}$/;

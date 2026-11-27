@@ -6,9 +6,7 @@ import {
   type RosterExtraction,
 } from './rosterSchema.js';
 
-const GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
-const DEFAULT_MODEL = 'gemini-3.1-flash-lite';
 /**
  * One provider attempt. The app owns retries (backoff, a 60s budget, Cancel), so each attempt must end well inside
  * that budget and under the parseRoster action timeout. ROSTER_LLM_ATTEMPT_TIMEOUT_MS overrides it.
@@ -30,11 +28,6 @@ export interface RosterLlmResult {
   outputTokens: number | null;
 }
 
-type GenerateContentResponse = {
-  candidates?: { content?: { parts?: { text?: string }[] }; finishReason?: string }[];
-  usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
-};
-
 function unquote(value: string): string {
   const trimmed = value.trim();
   if (
@@ -50,73 +43,34 @@ function env(name: string): string {
   return unquote(process.env[name] ?? '');
 }
 
+/** "a,b", "'a,b'" or "'a','b'" all give [a, b]: quotes around the whole list or each item are dropped. */
 function csv(value: string | undefined): string[] {
-  return (value ?? '')
+  return unquote(value ?? '')
     .split(',')
     .map((item) => unquote(item))
     .filter(Boolean);
 }
 
 /**
- * ROSTER_LLM_MODELS and OPENROUTER_API_KEY select OpenRouter.
- * ROSTER_LLM_MODEL and GEMINI_API_KEY are used only when OpenRouter is not configured.
- * A leftover ROSTER_LLM_PROVIDER=gemini does not keep calling Gemini once the OpenRouter settings are present.
+ * Roster reading goes through OpenRouter: OPENROUTER_API_KEY and ROSTER_LLM_MODELS (a comma-separated list, first
+ * choice first) must both be set. ROSTER_LLM_PROVIDER='none' turns roster reading off; anything else ('openrouter',
+ * empty, or a leftover value) uses OpenRouter when it's configured.
  */
 export function rosterLlmConfig() {
   const requested = env('ROSTER_LLM_PROVIDER').toLowerCase();
   /** Sending the raw file skips redaction, so it must only be enabled when the route does not train on inputs. */
   const allowRawFiles = env('ROSTER_LLM_ALLOW_RAW_FILES').toLowerCase() === 'true';
-  const openRouterKey = env('OPENROUTER_API_KEY');
-  const openRouterModels = csv(process.env.ROSTER_LLM_MODELS);
-
-  if (requested !== 'gemini' && requested !== 'none' && requested !== 'openrouter' && requested !== '') {
+  const apiKey = env('OPENROUTER_API_KEY');
+  const models = csv(process.env.ROSTER_LLM_MODELS);
+  if (requested === 'none') {
     return { provider: 'none' as const, enabled: false, apiKey: '', models: [] as string[], allowRawFiles };
   }
-
-  if (requested !== 'none' && openRouterKey && openRouterModels.length > 0) {
-    return {
-      provider: 'openrouter' as const,
-      enabled: true,
-      apiKey: openRouterKey,
-      models: openRouterModels,
-      allowRawFiles,
-    };
-  }
-
-  if (requested === 'openrouter') {
-    return { provider: 'openrouter' as const, enabled: false, apiKey: openRouterKey, models: openRouterModels, allowRawFiles };
-  }
-
-  if (requested === 'gemini' || (requested === '' && env('GEMINI_API_KEY'))) {
-    const apiKey = env('GEMINI_API_KEY');
-    const model = env('ROSTER_LLM_MODEL') || DEFAULT_MODEL;
-    return { provider: 'gemini' as const, enabled: Boolean(apiKey), apiKey, models: [model], allowRawFiles };
-  }
-
-  return { provider: 'none' as const, enabled: false, apiKey: '', models: [] as string[], allowRawFiles };
+  return { provider: 'openrouter' as const, enabled: Boolean(apiKey && models.length), apiKey, models, allowRawFiles };
 }
 
 /** Rosters often print day and month only; the model needs today to pick the year. */
 function todayLine(): string {
   return `Today's date: ${new Date().toISOString().slice(0, 10)}`;
-}
-
-function requestBody(input: RosterLlmInput) {
-  const inputPart =
-    input.kind === 'text'
-      ? { text: `--- ROSTER TEXT ---\n${input.text}` }
-      : { inline_data: { mime_type: input.mimeType, data: input.bytes.toString('base64') } };
-
-  return {
-    system_instruction: { parts: [{ text: ROSTER_EXTRACTION_INSTRUCTIONS }] },
-    contents: [{ role: 'user', parts: [{ text: todayLine() }, inputPart] }],
-    // Temperature stays at the Gemini 3 default: Google warns lower values can cause looping.
-    generationConfig: {
-      maxOutputTokens: MAX_OUTPUT_TOKENS,
-      responseMimeType: 'application/json',
-      responseJsonSchema: ROSTER_EXTRACTION_SCHEMA,
-    },
-  };
 }
 
 function openRouterContent(input: RosterLlmInput) {
@@ -263,21 +217,6 @@ function parseJsonText(text: string): unknown {
   }
 }
 
-function geminiResult(payload: GenerateContentResponse, model: string): RosterLlmResult | null {
-  const text = payload.candidates?.[0]?.content?.parts
-    ?.map((part) => part.text ?? '')
-    .join('')
-    .trim();
-  const extraction = validateExtraction(parseJsonText(text ?? ''));
-  if (!extraction) return null;
-  return {
-    extraction,
-    model,
-    inputTokens: payload.usageMetadata?.promptTokenCount ?? null,
-    outputTokens: payload.usageMetadata?.candidatesTokenCount ?? null,
-  };
-}
-
 function openRouterResult(payload: OpenRouterResponse, fallbackModel: string): RosterLlmResult | null {
   const content = payload.choices?.[0]?.message?.content;
   const text = typeof content === 'string' ? content : content?.map((part) => part.text ?? '').join('');
@@ -297,31 +236,7 @@ export async function extractRosterDuties(input: RosterLlmInput): Promise<Roster
     throw new RosterImportError('ROSTER_PARSER_UNAVAILABLE', 'Roster LLM is not configured', FORWARDED_ERROR);
   }
 
-  if (config.provider === 'openrouter') {
-    return extractWithOpenRouter(input, config.apiKey, config.models);
-  }
-  return extractWithGemini(input, config.apiKey, config.models[0]);
-}
-
-async function extractWithGemini(input: RosterLlmInput, apiKey: string, model: string): Promise<RosterLlmResult> {
-  const body = requestBody(input);
-  const response = await callOnce(
-    `${GEMINI_BASE_URL}/models/${encodeURIComponent(model)}:generateContent`,
-    { 'content-type': 'application/json', 'x-goog-api-key': apiKey },
-    body,
-    'Gemini',
-  );
-  if (!response.ok) throw await providerFailure(response, 'Gemini');
-
-  const payload = (await response.json()) as GenerateContentResponse;
-  const result = geminiResult(payload, model);
-  if (!result) {
-    throw new RosterImportError(
-      'ROSTER_PARSE_INVALID',
-      `Gemini returned no valid extraction (finishReason ${payload.candidates?.[0]?.finishReason ?? 'unknown'})`,
-    );
-  }
-  return result;
+  return extractWithOpenRouter(input, config.apiKey, config.models);
 }
 
 async function extractWithOpenRouter(input: RosterLlmInput, apiKey: string, models: string[]): Promise<RosterLlmResult> {

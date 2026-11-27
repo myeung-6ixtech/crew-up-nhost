@@ -220,43 +220,10 @@ test('pdf text keeps one printed row per line', async () => {
   ]);
 });
 
-test('gemini call sends redacted text with the schema and parses the reply', async (t) => {
-  process.env.ROSTER_LLM_PROVIDER = 'gemini';
-  process.env.GEMINI_API_KEY = 'test-key';
-  process.env.ROSTER_LLM_MODEL = 'gemini-3.1-flash-lite';
-  delete process.env.OPENROUTER_API_KEY;
-  delete process.env.ROSTER_LLM_MODELS;
-  let request;
-  t.mock.method(globalThis, 'fetch', async (url, init) => {
-    request = { url, init, body: JSON.parse(init.body) };
-    return new Response(
-      JSON.stringify({
-        candidates: [
-          { content: { parts: [{ text: JSON.stringify({ home_base: 'SIN', duties: [leg({})], warnings: [] }) }] } },
-        ],
-        usageMetadata: { promptTokenCount: 1200, candidatesTokenCount: 300 },
-      }),
-      { status: 200 },
-    );
-  });
-
-  const result = await extractRosterDuties({ kind: 'text', text: '03OCT SQ322 SIN 2330 LHR 0615' });
-
-  assert.match(request.url, /models\/gemini-3\.1-flash-lite:generateContent$/);
-  assert.equal(request.init.headers['x-goog-api-key'], 'test-key');
-  assert.equal(request.body.generationConfig.maxOutputTokens, 4096);
-  assert.equal(request.body.generationConfig.responseMimeType, 'application/json');
-  assert.ok(request.body.generationConfig.responseJsonSchema.properties.duties);
-  assert.equal('temperature' in request.body.generationConfig, false);
-  assert.equal(result.extraction.duties[0].flight_number, 'SQ322');
-  assert.equal(result.inputTokens, 1200);
-});
-
-test('gemini failures map to roster error codes', async (t) => {
-  process.env.ROSTER_LLM_PROVIDER = 'gemini';
-  process.env.GEMINI_API_KEY = 'test-key';
-  delete process.env.OPENROUTER_API_KEY;
-  delete process.env.ROSTER_LLM_MODELS;
+test('openrouter failures map to roster error codes', async (t) => {
+  process.env.ROSTER_LLM_PROVIDER = 'openrouter';
+  process.env.OPENROUTER_API_KEY = 'or-test';
+  process.env.ROSTER_LLM_MODELS = 'google/gemini-3.1-flash-lite';
 
   let rateLimitCalls = 0;
   t.mock.method(globalThis, 'fetch', async () => {
@@ -267,11 +234,30 @@ test('gemini failures map to roster error codes', async (t) => {
   assert.equal(rateLimitCalls, 1);
 
   t.mock.method(globalThis, 'fetch', async () =>
-    new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'not json' }] } }] }), { status: 200 }),
+    new Response(JSON.stringify({ choices: [{ message: { content: 'not json' } }] }), { status: 200 }),
   );
   await assert.rejects(extractRosterDuties({ kind: 'text', text: 'x' }), { code: 'ROSTER_PARSE_INVALID' });
 
-  process.env.GEMINI_API_KEY = '';
+  process.env.OPENROUTER_API_KEY = '';
+  await assert.rejects(extractRosterDuties({ kind: 'text', text: 'x' }), { code: 'ROSTER_PARSER_UNAVAILABLE' });
+});
+
+test("quoted secrets work, and ROSTER_LLM_PROVIDER='none' turns roster reading off", async (t) => {
+  process.env.ROSTER_LLM_PROVIDER = "'openrouter'";
+  process.env.OPENROUTER_API_KEY = "'or-test'";
+  process.env.ROSTER_LLM_MODELS = "'google/gemini-3.1-flash-lite,anthropic/claude-haiku-5.5'";
+  let models;
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    models = JSON.parse(init.body).models;
+    return new Response(
+      JSON.stringify({ choices: [{ message: { content: JSON.stringify({ home_base: null, duties: [leg({})], warnings: [] }) } }] }),
+      { status: 200 },
+    );
+  });
+  await extractRosterDuties({ kind: 'text', text: 'x' });
+  assert.deepEqual(models, ['google/gemini-3.1-flash-lite', 'anthropic/claude-haiku-5.5']);
+
+  process.env.ROSTER_LLM_PROVIDER = 'none';
   await assert.rejects(extractRosterDuties({ kind: 'text', text: 'x' }), { code: 'ROSTER_PARSER_UNAVAILABLE' });
 });
 
@@ -324,7 +310,7 @@ test('openrouter tries the next model once when the first reply is not a roster'
   assert.equal(result.extraction.duties[0].flight_number, 'SQ322');
 });
 
-test('openrouter does not inherit the Gemini model name', async (t) => {
+test('openrouter ignores a leftover ROSTER_LLM_MODEL', async (t) => {
   process.env.ROSTER_LLM_PROVIDER = 'openrouter';
   process.env.OPENROUTER_API_KEY = 'or-test';
   process.env.ROSTER_LLM_MODEL = 'gemini-3.1-flash-lite';
@@ -345,7 +331,7 @@ test('openrouter does not inherit the Gemini model name', async (t) => {
   assert.deepEqual(models, ['writer/free-text:free']);
 });
 
-test('openrouter without its own model list does not call Gemini', async () => {
+test('openrouter without a model list is unavailable', async () => {
   process.env.ROSTER_LLM_PROVIDER = 'openrouter';
   process.env.OPENROUTER_API_KEY = 'or-test';
   process.env.ROSTER_LLM_MODEL = 'gemini-3.1-flash-lite';
@@ -354,7 +340,7 @@ test('openrouter without its own model list does not call Gemini', async () => {
   await assert.rejects(extractRosterDuties({ kind: 'text', text: 'x' }), { code: 'ROSTER_PARSER_UNAVAILABLE' });
 });
 
-test('a leftover gemini provider does not win when OpenRouter is configured', async (t) => {
+test('a leftover ROSTER_LLM_PROVIDER value still uses OpenRouter', async (t) => {
   process.env.ROSTER_LLM_PROVIDER = 'gemini';
   process.env.GEMINI_API_KEY = 'test-key';
   process.env.ROSTER_LLM_MODEL = 'gemini-3.1-flash-lite';

@@ -5,7 +5,6 @@ import { rosterLlmConfig } from './rosterLlm.js';
 const CONSENT_REVISION = '2026-10';
 
 const PROVIDER_NAMES: Record<string, string> = {
-  gemini: 'Google Gemini',
   openrouter: 'OpenRouter',
 };
 

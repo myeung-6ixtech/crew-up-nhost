@@ -25,14 +25,6 @@ name = 'ROSTER_LLM_PROVIDER'
 value = '{{ secrets.ROSTER_LLM_PROVIDER }}'
 
 [[global.environment]]
-name = 'GEMINI_API_KEY'
-value = '{{ secrets.GEMINI_API_KEY }}'
-
-[[global.environment]]
-name = 'ROSTER_LLM_MODEL'
-value = '{{ secrets.ROSTER_LLM_MODEL }}'
-
-[[global.environment]]
 name = 'ROSTER_LLM_ALLOW_RAW_FILES'
 value = '{{ secrets.ROSTER_LLM_ALLOW_RAW_FILES }}'
 

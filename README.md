@@ -217,7 +217,7 @@ Cloud: `nhost secrets create|update` per environment.
 | Variable | Used by |
 |---|---|
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | Nhost Auth → Google OAuth provider |
-| `ROSTER_LLM_PROVIDER`, `GEMINI_API_KEY`, `ROSTER_LLM_MODEL`, `ROSTER_LLM_ALLOW_RAW_FILES` | `roster-parse` — see `documentation/features/gemini-flash-lite.md`. Free-tier keys: synthetic rosters only |
+| `ROSTER_LLM_PROVIDER` (`openrouter`, or `none` to turn off), `OPENROUTER_API_KEY`, `ROSTER_LLM_MODELS` (comma-separated, first choice first), `ROSTER_LLM_ALLOW_RAW_FILES` | `roster-parse`, through OpenRouter. No quotes needed in the Nhost dashboard |
 | `ROSTER_AI_PROVIDER_NAME` (optional) | Provider named on the roster AI consent screen (`client/roster/consent`). Changing it, or the provider, asks everyone to consent again |
 | `RESEND_API_KEY`, `STAFF_ALERT_EMAIL`, `STAFF_ALERT_FROM` (optional) | New-report email to the moderation inbox from `submit-report` |
 | `FCM_SERVER_KEY` / `APNS_KEY` | `notification-dispatch` (push stub) |
