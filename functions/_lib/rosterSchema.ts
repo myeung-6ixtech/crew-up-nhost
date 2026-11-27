@@ -82,9 +82,10 @@ Rules:
 3. Times must be ISO 8601 with an explicit UTC offset. If the roster states times are UTC/Z, use +00:00. If they are local times, use the offset of that airport on that date. If you cannot tell which, set the time to null and add a warning.
 4. Arrivals after midnight belong to the next date; do not reuse the departure date.
 5. Use IATA airport codes. If only ICAO codes are printed, convert them when you are certain, otherwise keep the ICAO code.
-6. Never output a person's name, staff number, hotel, or crew list, even if present. Text shown as [redacted] was removed on purpose.
-7. Set confidence below 0.8 for anything read from an unclear or ambiguous layout.
-8. If the roster does not print the year, use the year that puts the duty nearest to today's date, which is given with the roster.`;
+6. Never output a person's name, staff number, hotel, or crew list, even if present. Text shown as [redacted] was removed on purpose; the rest of that row is still valid.
+7. In roster text, " | " separates the printed columns of a table row. Read each row column by column (date, duty, flight, from, to, times). A grid roster may put days across the columns.
+8. Set confidence below 0.8 for anything read from an unclear or ambiguous layout.
+9. If the roster does not print the year, use the year that puts the duty nearest to today's date, which is given with the roster.`;
 
 export const PARSER_VERSION = 'gemini-roster-v1';
 

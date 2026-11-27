@@ -484,3 +484,43 @@ test('a dropped connection is retryable', async (t) => {
   });
   await assert.rejects(extractRosterDuties({ kind: 'text', text: 'x' }), { code: 'ROSTER_PARSER_TIMEOUT', retryable: true });
 });
+
+const { itemsToLines } = await import('../functions/_lib/rosterPdf.ts');
+
+test('pdf rows keep their columns apart', () => {
+  // A table row: date, flight, from, dep, to, arr, each in its own column.
+  const lines = itemsToLines([
+    { str: '03OCT', x: 40, y: 700, width: 30 },
+    { str: 'SQ322', x: 110, y: 700, width: 30 },
+    { str: 'SIN', x: 180, y: 700, width: 18 },
+    { str: '2330', x: 230, y: 700, width: 22 },
+    { str: 'LHR', x: 290, y: 700, width: 18 },
+    { str: '0615', x: 340, y: 700, width: 22 },
+    // Words of one cell stay joined with a space; a word split in two stays one word.
+    { str: 'Layover', x: 40, y: 680, width: 38 },
+    { str: 'London', x: 81, y: 680, width: 32 },
+    { str: 'Heath', x: 140, y: 680, width: 25 },
+    { str: 'row', x: 165, y: 680, width: 16 },
+  ]);
+  assert.deepEqual(lines, ['03OCT | SQ322 | SIN | 2330 | LHR | 0615', 'Layover London | Heathrow']);
+});
+
+test('a hotel on a flight row loses only the hotel; people still lose the whole line', () => {
+  const { text, redactedLines } = redactRosterText(
+    [
+      '05OCT | LHR | 0615 | Hotel Park Plaza Westminster | 1100',
+      '06OCT SQ317 LHR 1100 SIN 0730 Hotel Marriott Changi',
+      'Hotel: Park Plaza Westminster',
+      '07OCT | SQ318 | SIN | 0900 | Captain TAN J',
+      'TAN MEI LING | Staff No 123456 | 08OCT SQ322 2330',
+    ].join('\n'),
+  );
+  const lines = text.split('\n');
+  assert.equal(lines[0], '05OCT | LHR | 0615 | [redacted] | 1100');
+  assert.equal(lines[1], '06OCT SQ317 LHR 1100 SIN 0730 [redacted]');
+  assert.equal(lines[2], '[redacted]');
+  assert.equal(lines[3], '[redacted]');
+  assert.equal(lines[4], '[redacted]');
+  assert.equal(redactedLines, 5);
+  assert.doesNotMatch(text, /Park Plaza|Marriott|TAN|123456/);
+});
