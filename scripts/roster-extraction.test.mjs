@@ -575,13 +575,12 @@ test('a hotel on a flight row loses only the hotel; people still lose the whole 
   assert.doesNotMatch(text, /Park Plaza|Marriott|TAN|123456/);
 });
 
-test('a page image is a png of the rendered page', async () => {
+test('a text-only pdf has no embedded page image', async () => {
   const images = await extractPdfPageImages(
     pdfWithRows(['03OCT SQ322 SIN 2330 LHR 0615']),
     2,
   );
-  assert.equal(images.length, 1);
-  assert.equal(images[0].subarray(0, 4).toString('hex'), '89504e47');
+  assert.deepEqual(images, []);
 });
 
 test('rgba pixels encode as a png', () => {

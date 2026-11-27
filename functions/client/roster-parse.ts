@@ -71,8 +71,8 @@ function readContext(req: Request) {
 
 /**
  * Reads a roster by the method that fits the file, then the next method when that read does not return duties.
- * A text layer is sent as redacted text. A thin or failed text layer is sent as page images. The original PDF is
- * last, and only when raw files are allowed.
+ * A text layer is sent as redacted text. A thin or failed text layer is sent as the scan embedded in each page.
+ * The original PDF is last, and only when raw files are allowed.
  */
 async function readRoster(
   bytes: Buffer,

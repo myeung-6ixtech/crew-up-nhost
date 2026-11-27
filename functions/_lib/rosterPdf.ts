@@ -1,5 +1,5 @@
 import { deflateSync } from 'node:zlib';
-import { createIsomorphicCanvasFactory, extractImages, getDocumentProxy, renderPageAsImage } from 'unpdf';
+import { extractImages, getDocumentProxy } from 'unpdf';
 import { RosterImportError } from './rosterErrors.js';
 
 type PositionedText = { str: string; x: number; y: number; width?: number };
@@ -91,46 +91,11 @@ const MAX_PAGE_IMAGE_BYTES = 4 * 1024 * 1024;
 const MIN_EMBEDDED_EDGE = 400;
 
 /**
- * Page images for a PDF the text layer could not carry. Renders each page, and if that cannot run, pulls out an
- * embedded scan instead. An empty list means neither method found a picture.
+ * Page images for a PDF the text layer could not carry. Pulls the large picture embedded in each page (a scan)
+ * and encodes it as a PNG. A text-only PDF has none. Native canvas is not used: Nhost bundles functions with
+ * esbuild, which cannot load a .node addon.
  */
 export async function extractPdfPageImages(bytes: Buffer, maxPages: number): Promise<Buffer[]> {
-  const rendered = await renderPdfPages(bytes, maxPages);
-  if (rendered.length) return rendered;
-  return embeddedPdfImages(bytes, maxPages);
-}
-
-async function renderPdfPages(bytes: Buffer, maxPages: number): Promise<Buffer[]> {
-  try {
-    const canvasImport = () => import('@napi-rs/canvas');
-    const CanvasFactory = await createIsomorphicCanvasFactory(canvasImport);
-    const pdf = await getDocumentProxy(new Uint8Array(bytes), { CanvasFactory });
-    try {
-      const count = Math.min(pdf.numPages, maxPages, MAX_PAGE_IMAGES);
-      const images: Buffer[] = [];
-      let total = 0;
-      for (let page = 1; page <= count; page += 1) {
-        let image: Buffer;
-        try {
-          image = Buffer.from(await renderPageAsImage(pdf, page, { canvasImport, width: MAX_PAGE_EDGE }));
-        } catch {
-          break;
-        }
-        if (!image.length) continue;
-        if (total + image.length > MAX_PAGE_IMAGE_BYTES) break;
-        total += image.length;
-        images.push(image);
-      }
-      return images;
-    } finally {
-      await releasePdf(pdf);
-    }
-  } catch {
-    return [];
-  }
-}
-
-async function embeddedPdfImages(bytes: Buffer, maxPages: number): Promise<Buffer[]> {
   try {
     const pdf = await getDocumentProxy(new Uint8Array(bytes));
     try {
