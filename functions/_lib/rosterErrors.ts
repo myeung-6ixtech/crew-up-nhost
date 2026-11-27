@@ -18,12 +18,22 @@ export class RosterImportError extends Error {
   readonly retryAfterSeconds: number | null;
   /** The provider's HTTP status (or the code in an error body), for logs. */
   readonly providerStatus: number | null;
+  /** Which upstream provider answered (OpenRouter's error metadata), for logs. */
+  readonly providerName: string | null;
+  /** The model that failed, for logs. */
+  readonly model: string | null;
 
   constructor(
     code: RosterErrorCode,
     message: string,
     statusCode = 422,
-    options: { retryable?: boolean; retryAfterSeconds?: number | null; providerStatus?: number | null } = {},
+    options: {
+      retryable?: boolean;
+      retryAfterSeconds?: number | null;
+      providerStatus?: number | null;
+      providerName?: string | null;
+      model?: string | null;
+    } = {},
   ) {
     super(message);
     this.name = 'RosterImportError';
@@ -32,5 +42,7 @@ export class RosterImportError extends Error {
     this.retryable = options.retryable ?? false;
     this.retryAfterSeconds = options.retryAfterSeconds ?? null;
     this.providerStatus = options.providerStatus ?? null;
+    this.providerName = options.providerName ?? null;
+    this.model = options.model ?? null;
   }
 }

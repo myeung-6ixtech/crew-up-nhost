@@ -106,7 +106,7 @@ function openRouterBody(models: string[], input: RosterLlmInput) {
   };
 }
 
-type OpenRouterError = { code?: number | string; message?: string };
+type OpenRouterError = { code?: number | string; message?: string; metadata?: { provider_name?: unknown } };
 
 type OpenRouterResponse = {
   model?: string;
@@ -147,20 +147,29 @@ async function callOnce(url: string, headers: Record<string, string>, body: unkn
 const PROVIDER_REASON_LIMIT = 200;
 
 /** A short one-line provider message is safe to log. Longer text can be the roster, so it is dropped. */
-function safeProviderReason(body: string): string | null {
-  let message = '';
-  try {
-    const parsed = JSON.parse(body) as { error?: { message?: unknown } | string; message?: unknown };
-    const detail = parsed?.error;
-    if (typeof detail === 'string') message = detail;
-    else if (detail && typeof detail === 'object' && typeof detail.message === 'string') message = detail.message;
-    else if (typeof parsed?.message === 'string') message = parsed.message;
-  } catch {
-    return null;
-  }
-  const reason = message.trim();
+/** OpenRouter's error message, kept only when it is short and one line (a long one may echo the roster). */
+function safeReason(message: unknown): string | null {
+  const reason = typeof message === 'string' ? message.trim() : '';
   if (!reason || reason.length > PROVIDER_REASON_LIMIT || /[\r\n]/.test(reason)) return null;
   return reason;
+}
+
+/** The upstream provider OpenRouter names in an error's metadata (never the flagged input it may also carry). */
+function providerNameOf(error: OpenRouterError | undefined): string | null {
+  const name = error?.metadata?.provider_name;
+  return typeof name === 'string' && name.length <= 60 ? name : null;
+}
+
+function safeProviderBody(body: string): { reason: string | null; providerName: string | null } {
+  try {
+    const parsed = JSON.parse(body) as { error?: OpenRouterError | string; message?: unknown };
+    const detail = parsed?.error;
+    if (typeof detail === 'string') return { reason: safeReason(detail), providerName: null };
+    if (detail && typeof detail === 'object') return { reason: safeReason(detail.message), providerName: providerNameOf(detail) };
+    return { reason: safeReason(parsed?.message), providerName: null };
+  } catch {
+    return { reason: null, providerName: null };
+  }
 }
 
 /** Retry-After as seconds (number or HTTP date). Capped so one header can't hold a read for minutes. */
@@ -171,41 +180,52 @@ function retryAfterSeconds(header: string | null): number | null {
   return Number.isFinite(value) && value > 0 ? Math.min(Math.ceil(value), 60) : null;
 }
 
+type FailureContext = { providerName?: string | null; model?: string | null };
+
 /** Maps a provider status (HTTP, or the code in an error body) to a roster error. */
-function failureFor(status: number, reason: string | null, label: string, retryAfter: number | null): RosterImportError {
+
+function failureFor(
+  status: number,
+  reason: string | null,
+  label: string,
+  retryAfter: number | null,
+  context: FailureContext = {},
+): RosterImportError {
   const detail = reason ? `${label} refused the request (${status}): ${reason}` : `${label} request failed with status ${status}`;
   if (status === 429) {
     return new RosterImportError('ROSTER_PARSER_BUSY', reason ? `${label} rate limit reached: ${reason}` : `${label} rate limit reached`, FORWARDED_ERROR, {
       retryable: true,
       retryAfterSeconds: retryAfter,
       providerStatus: status,
+      ...context,
     });
   }
   if (RETRYABLE_STATUSES.has(status)) {
-    return new RosterImportError('ROSTER_PARSER_TIMEOUT', detail, FORWARDED_ERROR, { retryable: true, retryAfterSeconds: retryAfter, providerStatus: status });
+    return new RosterImportError('ROSTER_PARSER_TIMEOUT', detail, FORWARDED_ERROR, { retryable: true, retryAfterSeconds: retryAfter, providerStatus: status, ...context });
   }
   if (status === 413) {
-    return new RosterImportError('ROSTER_FILE_TOO_LARGE', detail, FORWARDED_ERROR, { providerStatus: status });
+    return new RosterImportError('ROSTER_FILE_TOO_LARGE', detail, FORWARDED_ERROR, { providerStatus: status, ...context });
   }
-  return new RosterImportError('ROSTER_PARSER_UNAVAILABLE', detail, FORWARDED_ERROR, { providerStatus: status });
+  return new RosterImportError('ROSTER_PARSER_UNAVAILABLE', detail, FORWARDED_ERROR, { providerStatus: status, ...context });
 }
 
-async function providerFailure(response: Response, label: string): Promise<RosterImportError> {
-  const reason = safeProviderReason(await response.text().catch(() => ''));
-  return failureFor(response.status, reason, label, retryAfterSeconds(response.headers.get('retry-after')));
+async function providerFailure(response: Response, label: string, model: string): Promise<RosterImportError> {
+  const { reason, providerName } = safeProviderBody(await response.text().catch(() => ''));
+  return failureFor(response.status, reason, label, retryAfterSeconds(response.headers.get('retry-after')), { providerName, model });
 }
 
 /**
  * OpenRouter can answer 200 with an `error` object instead of choices (a provider failed after routing), at the top
  * level or on the choice. That is a failure with the code it carries, not an empty extraction.
  */
-function embeddedFailure(payload: OpenRouterResponse, label: string): RosterImportError | null {
+function embeddedFailure(payload: OpenRouterResponse, label: string, model: string): RosterImportError | null {
   const error = payload.error ?? payload.choices?.[0]?.error;
   if (!error) return null;
   const status = typeof error.code === 'number' ? error.code : Number(error.code);
-  const message = typeof error.message === 'string' ? error.message.trim() : '';
-  const reason = message && message.length <= PROVIDER_REASON_LIMIT && !/[\r\n]/.test(message) ? message : null;
-  return failureFor(Number.isFinite(status) ? status : 502, reason, label, null);
+  return failureFor(Number.isFinite(status) ? status : 502, safeReason(error.message), label, null, {
+    providerName: providerNameOf(error),
+    model,
+  });
 }
 
 function parseJsonText(text: string): unknown {
@@ -239,30 +259,51 @@ export async function extractRosterDuties(input: RosterLlmInput): Promise<Roster
   return extractWithOpenRouter(input, config.apiKey, config.models);
 }
 
+/**
+ * Refusals that belong to one model or its provider: a moderation or Terms of Service block (403), a request that
+ * model cannot take (400, 404, 413, 422) or a legal block (451). OpenRouter does not fall back to the next model in
+ * `models` on these, so the next model gets a request of its own. 401 (bad key) and 402 (no credits) are the
+ * account's, and busy statuses already went through OpenRouter's own fallback; both end the read.
+ */
+const MODEL_REFUSAL_STATUSES = new Set([400, 403, 404, 413, 422, 451]);
+
+/** No new attempt starts after this long, so a full 45s attempt still ends inside the 90s action timeout. */
+const FALLBACK_BUDGET_MS = 40_000;
+
+/**
+ * Tries the models in order. Each request lists the model and the ones after it, so OpenRouter can still fall back
+ * on outages; a refusal or an unusable reply moves on to the next model by itself.
+ */
 async function extractWithOpenRouter(input: RosterLlmInput, apiKey: string, models: string[]): Promise<RosterLlmResult> {
   const headers = { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` };
-  const response = await callOnce(OPENROUTER_URL, headers, openRouterBody(models, input), 'OpenRouter');
-  if (!response.ok) throw await providerFailure(response, 'OpenRouter');
+  const startedAt = Date.now();
+  let lastError: RosterImportError | null = null;
 
-  const payload = (await response.json()) as OpenRouterResponse;
-  const embedded = embeddedFailure(payload, 'OpenRouter');
-  if (embedded) throw embedded;
-  const result = openRouterResult(payload, models[0]);
-  if (result) return result;
+  for (let index = 0; index < models.length; index += 1) {
+    if (index > 0 && Date.now() - startedAt > FALLBACK_BUDGET_MS) break;
+    const model = models[index];
+    const chain = models.slice(index);
+    const response = await callOnce(OPENROUTER_URL, headers, openRouterBody(chain, input), 'OpenRouter');
+    if (!response.ok) {
+      const failure = await providerFailure(response, 'OpenRouter', model);
+      if (!MODEL_REFUSAL_STATUSES.has(response.status)) throw failure;
+      lastError = failure;
+      continue;
+    }
 
-  const remaining = models.slice(1);
-  if (!remaining.length) {
-    throw new RosterImportError('ROSTER_PARSE_INVALID', 'OpenRouter returned no valid extraction');
+    const payload = (await response.json()) as OpenRouterResponse;
+    const embedded = embeddedFailure(payload, 'OpenRouter', payload.model || model);
+    if (embedded) {
+      if (embedded.retryable || !MODEL_REFUSAL_STATUSES.has(embedded.providerStatus ?? 0)) throw embedded;
+      lastError = embedded;
+      continue;
+    }
+    const result = openRouterResult(payload, model);
+    if (result) return result;
+    lastError = new RosterImportError('ROSTER_PARSE_INVALID', 'OpenRouter returned no valid extraction', FORWARDED_ERROR, {
+      model: payload.model || model,
+    });
   }
 
-  const retry = await callOnce(OPENROUTER_URL, headers, openRouterBody(remaining, input), 'OpenRouter');
-  if (!retry.ok) throw await providerFailure(retry, 'OpenRouter');
-  const retryPayload = (await retry.json()) as OpenRouterResponse;
-  const retryEmbedded = embeddedFailure(retryPayload, 'OpenRouter');
-  if (retryEmbedded) throw retryEmbedded;
-  const retryResult = openRouterResult(retryPayload, remaining[0]);
-  if (!retryResult) {
-    throw new RosterImportError('ROSTER_PARSE_INVALID', 'OpenRouter returned no valid extraction');
-  }
-  return retryResult;
+  throw lastError ?? new RosterImportError('ROSTER_PARSE_INVALID', 'OpenRouter returned no valid extraction');
 }

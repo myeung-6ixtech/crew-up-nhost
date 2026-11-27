@@ -36,11 +36,12 @@ function log(level: 'info' | 'warn' | 'error', event: string, details: Record<st
 
 /**
  * Hasura surfaces `message` and `extensions` from a non-2xx action response as the GraphQL error. `retryable` and
- * `retryAfterSeconds` drive the app's retry loop; the app never shows the message or a status to the user.
+ * `retryAfterSeconds` drive the app's retry loop; the app never shows the message or a status to the user. The
+ * provider's own wording stays in the function log: the client only gets the code.
  */
 function rosterError(res: Response, error: RosterImportError) {
   return res.status(error.statusCode).json({
-    message: error.message,
+    message: error.code,
     extensions: { code: error.code, retryable: error.retryable, retryAfterSeconds: error.retryAfterSeconds },
   });
 }
@@ -188,6 +189,8 @@ export default async function rosterParse(req: Request, res: Response) {
         code: error.code,
         reason: error.message,
         providerStatus: error.providerStatus,
+        providerName: error.providerName,
+        model: error.model,
         retryable: error.retryable,
         retryAfterSeconds: error.retryAfterSeconds,
         latencyMs: Date.now() - startedAt,

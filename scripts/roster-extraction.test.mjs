@@ -408,6 +408,70 @@ test('openrouter error text that looks like a roster is not kept', async (t) => 
   });
 });
 
+test('a model refused under provider terms falls through to the next model on its own', async (t) => {
+  process.env.ROSTER_LLM_PROVIDER = 'openrouter';
+  process.env.OPENROUTER_API_KEY = 'or-test';
+  process.env.ROSTER_LLM_MODELS = 'first/a,second/b,third/c';
+  const sent = [];
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    const models = JSON.parse(init.body).models;
+    sent.push(models);
+    if (models[0] === 'first/a') {
+      return new Response(
+        JSON.stringify({
+          error: {
+            code: 403,
+            message: 'The request is prohibited due to a violation of provider Terms Of Service.',
+            metadata: { provider_name: 'Google', flagged_input: '03OCT SQ322' },
+          },
+        }),
+        { status: 403 },
+      );
+    }
+    return new Response(
+      JSON.stringify({ model: models[0], choices: [{ message: { content: JSON.stringify({ home_base: null, duties: [leg({})], warnings: [] }) } }] }),
+      { status: 200 },
+    );
+  });
+  const result = await extractRosterDuties({ kind: 'text', text: 'x' });
+  assert.deepEqual(sent, [['first/a', 'second/b', 'third/c'], ['second/b', 'third/c']]);
+  assert.equal(result.model, 'second/b');
+});
+
+test('when every model refuses, the last refusal comes back with the provider for the log', async (t) => {
+  process.env.ROSTER_LLM_PROVIDER = 'openrouter';
+  process.env.OPENROUTER_API_KEY = 'or-test';
+  process.env.ROSTER_LLM_MODELS = 'first/a,second/b';
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    calls += 1;
+    return new Response(JSON.stringify({ error: { code: 403, message: 'Flagged', metadata: { provider_name: 'OpenAI' } } }), { status: 403 });
+  });
+  await assert.rejects(extractRosterDuties({ kind: 'text', text: 'x' }), (error) => {
+    assert.equal(error.code, 'ROSTER_PARSER_UNAVAILABLE');
+    assert.equal(error.retryable, false);
+    assert.equal(error.providerName, 'OpenAI');
+    assert.equal(error.model, 'second/b');
+    return true;
+  });
+  assert.equal(calls, 2);
+});
+
+test('an account refusal (401, 402) or a busy provider does not walk the model list', async (t) => {
+  process.env.ROSTER_LLM_PROVIDER = 'openrouter';
+  process.env.OPENROUTER_API_KEY = 'or-test';
+  process.env.ROSTER_LLM_MODELS = 'first/a,second/b';
+  for (const status of [401, 402, 429, 503]) {
+    let calls = 0;
+    t.mock.method(globalThis, 'fetch', async () => {
+      calls += 1;
+      return new Response('{}', { status });
+    });
+    await assert.rejects(extractRosterDuties({ kind: 'text', text: 'x' }));
+    assert.equal(calls, 1, `status ${status}`);
+  }
+});
+
 // Retry policy: the function makes one attempt and says whether the app may try the same file again.
 const useOpenRouter = () => {
   process.env.ROSTER_LLM_PROVIDER = 'openrouter';
