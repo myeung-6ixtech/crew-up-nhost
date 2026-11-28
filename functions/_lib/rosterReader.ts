@@ -28,6 +28,11 @@ const MAX_PDF_PAGES = 20;
 const MIN_TEXT_CHARS = 200;
 /** A route after the first only starts with at least this long left before the deadline. */
 const MIN_ROUTE_MS = 20_000;
+/**
+ * A route with others still to try gets at most this much, so a slow read of the whole PDF cannot use up the time
+ * the redacted text needs. A route that runs out of its share moves on to the next.
+ */
+const ROUTE_SHARE_MS = 45_000;
 /** Without a deadline from the caller, the whole read must end within this (the action times out at 90s). */
 const DEFAULT_READ_MS = 80_000;
 
@@ -99,8 +104,10 @@ export async function readRoster(bytes: Buffer, mimeType: string, options: Roste
   let lastError: RosterImportError | null = null;
   let empty: RosterRead | null = null;
 
-  for (const route of routes) {
+  for (const [index, route] of routes.entries()) {
     if (attempts.length && deadlineAt - Date.now() < MIN_ROUTE_MS) break;
+    const isLast = index === routes.length - 1;
+    const routeContext = { ...context, deadlineAt: isLast ? deadlineAt : Math.min(deadlineAt, Date.now() + ROUTE_SHARE_MS) };
 
     let input: RosterLlmInput;
     let redactedLines = 0;
@@ -120,10 +127,11 @@ export async function readRoster(bytes: Buffer, mimeType: string, options: Roste
     attempts.push(route);
     let result: RosterLlmResult;
     try {
-      result = await extractRosterDuties(input, context);
+      result = await extractRosterDuties(input, routeContext);
     } catch (error) {
-      if (nextRouteMayWork(error)) {
-        lastError = error;
+      const outOfShare = error instanceof RosterImportError && error.code === 'ROSTER_PARSER_TIMEOUT' && !isLast;
+      if (outOfShare || nextRouteMayWork(error)) {
+        lastError = error as RosterImportError;
         continue;
       }
       throw error;

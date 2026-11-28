@@ -738,3 +738,36 @@ test('without raw files the PDF goes as text, and a month the model got wrong is
   assert.equal(read.periodMoved, 1);
   assert.equal(read.result.extraction.duties[0].departure_local_date, '2026-12-03');
 });
+
+/** A 200 whose body sends a keep-alive and then never finishes, as OpenRouter does while a model is still writing. */
+const stalledReply = (init) => {
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('\n '));
+      init.signal?.addEventListener('abort', () => controller.error(new DOMException('aborted', 'AbortError')));
+    },
+  });
+  return new Response(body, { status: 200 });
+};
+
+test('a reply that stalls after its headers still times out', async (t) => {
+  useOpenRouter();
+  process.env.ROSTER_LLM_ATTEMPT_TIMEOUT_MS = '50';
+  t.after(() => delete process.env.ROSTER_LLM_ATTEMPT_TIMEOUT_MS);
+  t.mock.method(globalThis, 'fetch', async (_url, init) => stalledReply(init));
+  await assert.rejects(extractRosterDuties({ kind: 'text', text: 'x' }), { code: 'ROSTER_PARSER_TIMEOUT', retryable: true });
+});
+
+test('a file read that runs out of time falls through to the text', async (t) => {
+  useOpenRouter();
+  process.env.ROSTER_LLM_ATTEMPT_TIMEOUT_MS = '50';
+  t.after(() => delete process.env.ROSTER_LLM_ATTEMPT_TIMEOUT_MS);
+  t.mock.method(globalThis, 'fetch', async (_url, init) =>
+    routeOf(init) === 'file'
+      ? stalledReply(init)
+      : replyWith([leg({ scheduled_departure: '2026-12-03T23:30:00+08:00', scheduled_arrival: '2026-12-04T06:15:00+00:00' })]),
+  );
+  const read = await readRoster(decemberRoster(), 'application/pdf', { allowRawFiles: true, today: '2026-11-20' });
+  assert.deepEqual(read.attempts, ['file', 'text']);
+  assert.equal(read.route, 'text');
+});

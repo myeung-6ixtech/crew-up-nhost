@@ -164,18 +164,28 @@ function attemptTimeoutMs(): number {
 export const RETRYABLE_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
 
 /** One attempt. A timeout or a dropped connection comes back as a retryable roster error. */
-async function callOnce(url: string, headers: Record<string, string>, body: unknown, label: string, timeoutMs: number): Promise<Response> {
+/** A provider reply, read in full. */
+type ProviderReply = { ok: boolean; status: number; retryAfter: string | null; body: string };
+
+/**
+ * One attempt, body included. OpenRouter answers 200 at once and keeps the connection open (whitespace keep-alives)
+ * while the model writes, so a timeout that stopped at the headers left the real wait unbounded. The timer runs
+ * until the last byte. A timeout or a dropped connection comes back as a retryable roster error.
+ */
+async function callOnce(url: string, headers: Record<string, string>, body: unknown, label: string, timeoutMs: number): Promise<ProviderReply> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(url, {
+    const response = await fetch(url, {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
       signal: controller.signal,
     });
+    const text = await response.text();
+    return { ok: response.ok, status: response.status, retryAfter: response.headers.get('retry-after'), body: text };
   } catch (error) {
-    if (error instanceof Error && error.name === 'AbortError') {
+    if (error instanceof Error && (error.name === 'AbortError' || controller.signal.aborted)) {
       throw new RosterImportError('ROSTER_PARSER_TIMEOUT', `${label} request timed out`, FORWARDED_ERROR, { retryable: true, providerStatus: 408 });
     }
     throw new RosterImportError('ROSTER_PARSER_TIMEOUT', `${label} connection failed`, FORWARDED_ERROR, { retryable: true });
@@ -249,9 +259,9 @@ function failureFor(
   return new RosterImportError('ROSTER_PARSER_UNAVAILABLE', detail, FORWARDED_ERROR, { providerStatus: status, ...context });
 }
 
-async function providerFailure(response: Response, label: string, model: string): Promise<RosterImportError> {
-  const { reason, providerName } = safeProviderBody(await response.text().catch(() => ''));
-  return failureFor(response.status, reason, label, retryAfterSeconds(response.headers.get('retry-after')), { providerName, model });
+function providerFailure(reply: ProviderReply, label: string, model: string): RosterImportError {
+  const { reason, providerName } = safeProviderBody(reply.body);
+  return failureFor(reply.status, reason, label, retryAfterSeconds(reply.retryAfter), { providerName, model });
 }
 
 /**
@@ -266,6 +276,15 @@ function embeddedFailure(payload: OpenRouterResponse, label: string, model: stri
     providerName: providerNameOf(error),
     model,
   });
+}
+
+function parseReply(body: string): OpenRouterResponse | null {
+  try {
+    const parsed = JSON.parse(body) as unknown;
+    return parsed && typeof parsed === 'object' ? (parsed as OpenRouterResponse) : null;
+  } catch {
+    return null;
+  }
 }
 
 function parseJsonText(text: string): unknown {
@@ -338,13 +357,17 @@ async function extractWithOpenRouter(
       Math.min(attemptTimeoutMs(), remaining),
     );
     if (!response.ok) {
-      const failure = await providerFailure(response, 'OpenRouter', model);
+      const failure = providerFailure(response, 'OpenRouter', model);
       if (!MODEL_REFUSAL_STATUSES.has(response.status)) throw failure;
       lastError = failure;
       continue;
     }
 
-    const payload = (await response.json()) as OpenRouterResponse;
+    const payload = parseReply(response.body);
+    if (!payload) {
+      lastError = new RosterImportError('ROSTER_PARSE_INVALID', 'OpenRouter reply was not JSON', FORWARDED_ERROR, { model });
+      continue;
+    }
     const embedded = embeddedFailure(payload, 'OpenRouter', payload.model || model);
     if (embedded) {
       if (embedded.retryable || !MODEL_REFUSAL_STATUSES.has(embedded.providerStatus ?? 0)) throw embedded;
