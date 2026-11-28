@@ -217,7 +217,7 @@ Cloud: `nhost secrets create|update` per environment.
 | Variable | Used by |
 |---|---|
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | Nhost Auth → Google OAuth provider |
-| `ROSTER_LLM_PROVIDER` (`openrouter`, or `none` to turn off), `OPENROUTER_API_KEY`, `ROSTER_LLM_MODELS` (comma-separated, first choice first), `ROSTER_LLM_ALLOW_RAW_FILES` | `roster-parse`, through OpenRouter. No quotes needed in the Nhost dashboard |
+| `ROSTER_LLM_PROVIDER` (`openrouter`, or `none` to turn off), `OPENROUTER_API_KEY`, `ROSTER_LLM_MODELS` (comma-separated, first choice first), `ROSTER_LLM_ALLOW_RAW_FILES` | `roster-parse`, through OpenRouter. `ROSTER_LLM_ALLOW_RAW_FILES=true` sends a PDF as the file first, then as redacted text. No quotes needed in the Nhost dashboard. Measure accuracy per route with `npm run eval:roster -- <folder>` (see `scripts/roster-eval.mjs`) |
 | `ROSTER_AI_PROVIDER_NAME` (optional) | Provider named on the roster AI consent screen (`client/roster/consent`). Changing it, or the provider, asks everyone to consent again |
 | `RESEND_API_KEY`, `STAFF_ALERT_EMAIL`, `STAFF_ALERT_FROM` (optional) | New-report email to the moderation inbox from `submit-report` |
 | `FCM_SERVER_KEY` / `APNS_KEY` | `notification-dispatch` (push stub) |

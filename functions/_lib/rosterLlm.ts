@@ -5,6 +5,7 @@ import {
   validateExtraction,
   type RosterExtraction,
 } from './rosterSchema.js';
+import type { RosterPeriod } from './rosterPeriod.js';
 
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
 /**
@@ -14,8 +15,25 @@ const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
 const DEFAULT_ATTEMPT_TIMEOUT_MS = 45_000;
 /** Hasura actions drop 5xx bodies, so the app never sees the error code. 422 still carries it. */
 const FORWARDED_ERROR = 422;
-/** A month of duties fits in this. A larger cap makes free hosts reject or stall the call. */
-const MAX_OUTPUT_TOKENS = 4_096;
+/**
+ * Room for a busy month: a leg is about 70–80 tokens of JSON, so 4,096 cut off after about 50 legs and the clipped
+ * reply read as invalid. Only the tokens written are billed.
+ */
+const MAX_OUTPUT_TOKENS = 12_000;
+/** A model after the first is only tried while at least this long is left before the read's deadline. */
+const MIN_ATTEMPT_MS = 15_000;
+/** Without a deadline from the caller, one call may run this long in all (inside the 90s action timeout). */
+const DEFAULT_READ_MS = 85_000;
+
+/** What the read knows beyond the file: the crew member's date, the period printed on the roster, the deadline. */
+export interface RosterReadContext {
+  /** YYYY-MM-DD in the crew member's zone. Defaults to the UTC date. */
+  today?: string;
+  /** Read from the PDF text by the server, when it found one. */
+  period?: RosterPeriod | null;
+  /** Epoch ms after which no attempt may still be running. */
+  deadlineAt?: number;
+}
 
 export type RosterLlmInput =
   | { kind: 'text'; text: string }
@@ -69,18 +87,30 @@ export function rosterLlmConfig() {
   return { provider: 'openrouter' as const, enabled: Boolean(apiKey && models.length), apiKey, models, allowRawFiles };
 }
 
-/** Rosters often print day and month only; the model needs today to pick the year. */
-function todayLine(): string {
-  return `Today's date: ${new Date().toISOString().slice(0, 10)}`;
+/**
+ * Rosters often print day and month only. Today supplies a missing year; the month comes from the printed period,
+ * which may be the month after today. A period the server read from the PDF text is passed on as a fact.
+ */
+function contextLines(context: RosterReadContext): string {
+  const lines = [
+    `Today's date: ${context.today ?? new Date().toISOString().slice(0, 10)} (the crew member's local date)`,
+    'Use today only to choose a year when the roster does not print one. The month comes from a planning period, roster period, or month heading on the roster, even when that month is after today.',
+  ];
+  if (context.period) {
+    lines.push(
+      `Roster period printed on this roster: ${context.period.start} to ${context.period.end}. Date every duty inside it, except carry-in or carry-out days the page shows outside it.`,
+    );
+  }
+  return lines.join('\n');
 }
 
-function openRouterContent(input: RosterLlmInput) {
+function openRouterContent(input: RosterLlmInput, context: RosterReadContext) {
   if (input.kind === 'text') {
-    return `${todayLine()}\n--- ROSTER TEXT ---\n${input.text}`;
+    return `${contextLines(context)}\n--- ROSTER TEXT ---\n${input.text}`;
   }
   if (input.kind === 'images') {
     return [
-      { type: 'text', text: `${todayLine()}\nExtract the duties from these roster page images, in page order.` },
+      { type: 'text', text: `${contextLines(context)}\nExtract the duties from these roster page images, in page order.` },
       ...input.images.map((image) => ({
         type: 'image_url',
         image_url: { url: `data:${image.mimeType};base64,${image.bytes.toString('base64')}` },
@@ -90,22 +120,22 @@ function openRouterContent(input: RosterLlmInput) {
   const data = input.bytes.toString('base64');
   if (input.mimeType === 'application/pdf') {
     return [
-      { type: 'text', text: `${todayLine()}\nExtract the duties from this roster PDF.` },
+      { type: 'text', text: `${contextLines(context)}\nExtract the duties from this roster PDF.` },
       { type: 'file', file: { filename: 'roster.pdf', file_data: `data:application/pdf;base64,${data}` } },
     ];
   }
   return [
-    { type: 'text', text: `${todayLine()}\nExtract the duties from this roster image.` },
+    { type: 'text', text: `${contextLines(context)}\nExtract the duties from this roster image.` },
     { type: 'image_url', image_url: { url: `data:${input.mimeType};base64,${data}` } },
   ];
 }
 
-function openRouterBody(models: string[], input: RosterLlmInput) {
+function openRouterBody(models: string[], input: RosterLlmInput, context: RosterReadContext) {
   return {
     models,
     messages: [
       { role: 'system', content: ROSTER_EXTRACTION_INSTRUCTIONS },
-      { role: 'user', content: openRouterContent(input) },
+      { role: 'user', content: openRouterContent(input, context) },
     ],
     provider: { data_collection: 'deny' },
     max_tokens: MAX_OUTPUT_TOKENS,
@@ -134,9 +164,9 @@ function attemptTimeoutMs(): number {
 export const RETRYABLE_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
 
 /** One attempt. A timeout or a dropped connection comes back as a retryable roster error. */
-async function callOnce(url: string, headers: Record<string, string>, body: unknown, label: string): Promise<Response> {
+async function callOnce(url: string, headers: Record<string, string>, body: unknown, label: string, timeoutMs: number): Promise<Response> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), attemptTimeoutMs());
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     return await fetch(url, {
       method: 'POST',
@@ -260,13 +290,13 @@ function openRouterResult(payload: OpenRouterResponse, fallbackModel: string): R
   };
 }
 
-export async function extractRosterDuties(input: RosterLlmInput): Promise<RosterLlmResult> {
+export async function extractRosterDuties(input: RosterLlmInput, context: RosterReadContext = {}): Promise<RosterLlmResult> {
   const config = rosterLlmConfig();
   if (!config.enabled) {
     throw new RosterImportError('ROSTER_PARSER_UNAVAILABLE', 'Roster LLM is not configured', FORWARDED_ERROR);
   }
 
-  return extractWithOpenRouter(input, config.apiKey, config.models);
+  return extractWithOpenRouter(input, config.apiKey, config.models, context);
 }
 
 /**
@@ -277,23 +307,36 @@ export async function extractRosterDuties(input: RosterLlmInput): Promise<Roster
  */
 const MODEL_REFUSAL_STATUSES = new Set([400, 403, 404, 413, 422, 451]);
 
-/** No new attempt starts after this long, so a full 45s attempt still ends inside the 90s action timeout. */
-const FALLBACK_BUDGET_MS = 40_000;
 
 /**
  * Tries the models in order. Each request lists the model and the ones after it, so OpenRouter can still fall back
  * on outages; a refusal or an unusable reply moves on to the next model by itself.
  */
-async function extractWithOpenRouter(input: RosterLlmInput, apiKey: string, models: string[]): Promise<RosterLlmResult> {
+async function extractWithOpenRouter(
+  input: RosterLlmInput,
+  apiKey: string,
+  models: string[],
+  context: RosterReadContext,
+): Promise<RosterLlmResult> {
   const headers = { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` };
-  const startedAt = Date.now();
+  const deadlineAt = context.deadlineAt ?? Date.now() + DEFAULT_READ_MS;
   let lastError: RosterImportError | null = null;
 
   for (let index = 0; index < models.length; index += 1) {
-    if (index > 0 && Date.now() - startedAt > FALLBACK_BUDGET_MS) break;
+    const remaining = deadlineAt - Date.now();
+    if (index > 0 && remaining < MIN_ATTEMPT_MS) break;
+    if (remaining <= 0) {
+      throw new RosterImportError('ROSTER_PARSER_TIMEOUT', 'OpenRouter read ran out of time', FORWARDED_ERROR, { retryable: true });
+    }
     const model = models[index];
     const chain = models.slice(index);
-    const response = await callOnce(OPENROUTER_URL, headers, openRouterBody(chain, input), 'OpenRouter');
+    const response = await callOnce(
+      OPENROUTER_URL,
+      headers,
+      openRouterBody(chain, input, context),
+      'OpenRouter',
+      Math.min(attemptTimeoutMs(), remaining),
+    );
     if (!response.ok) {
       const failure = await providerFailure(response, 'OpenRouter', model);
       if (!MODEL_REFUSAL_STATUSES.has(response.status)) throw failure;

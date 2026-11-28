@@ -1,10 +1,10 @@
 import type { Request, Response } from 'express';
 import { badRequest, requireUser, unauthorized } from '../_lib/auth.js';
-import { graphqlAsUser } from '../_lib/graphql.js';
+import { graphqlAsAdmin, graphqlAsUser } from '../_lib/graphql.js';
 import { RosterImportError } from '../_lib/rosterErrors.js';
-import { extractRosterDuties, rosterLlmConfig, type RosterLlmInput, type RosterLlmResult } from '../_lib/rosterLlm.js';
-import { extractPdfPageImages, extractPdfText } from '../_lib/rosterPdf.js';
-import { redactRosterText } from '../_lib/rosterRedact.js';
+import { rosterLlmConfig } from '../_lib/rosterLlm.js';
+import { localDate } from '../_lib/rosterPeriod.js';
+import { IMAGE_MIME_TYPES, readRoster } from '../_lib/rosterReader.js';
 import { PARSER_VERSION, layoversFromExtraction, tripsFromExtraction } from '../_lib/rosterSchema.js';
 import { hasCurrentRosterConsent } from '../_lib/rosterConsent.js';
 import { deleteFileAsAdmin, downloadFileAsUser } from '../_lib/storage.js';
@@ -25,15 +25,8 @@ interface StorageFileRow {
 }
 
 const MAX_FILE_BYTES = 10 * 1024 * 1024;
-const MAX_PDF_PAGES = 20;
-/** Below this, a PDF is treated as a scan with no usable text layer. */
-const MIN_TEXT_CHARS = 200;
-/**
- * A failed read may try the next method only while the whole read is still under this. A slow model reply is
- * returned as-is so a second attempt cannot run past the action timeout.
- */
-const NEXT_METHOD_BUDGET_MS = 30_000;
-const IMAGE_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/heic', 'image/heif']);
+/** The parseRoster action times out at 90s. Counted from the start of the request, download included. */
+const READ_DEADLINE_MS = 80_000;
 
 function log(level: 'info' | 'warn' | 'error', event: string, details: Record<string, unknown> = {}) {
   console[level](JSON.stringify({ scope: 'client/roster-parse', event, ...details }));
@@ -70,71 +63,31 @@ function readContext(req: Request) {
 }
 
 /**
- * Reads a roster by the method that fits the file, then the next method when that read does not return duties.
- * A text layer is sent as redacted text. A thin or failed text layer is sent as the scan embedded in each page.
- * The original PDF is last, and only when raw files are allowed.
+ * Today in the crew member's zone (the device zone saved on the profile, else the base airport's), so a roster read
+ * just after midnight in Singapore is not dated by yesterday's UTC date. UTC when neither is known.
  */
-async function readRoster(
-  bytes: Buffer,
-  mimeType: string,
-  allowRawFiles: boolean,
-): Promise<{ result: RosterLlmResult; input: RosterLlmInput; pages: number | null; redactedLines: number; attempts: string[] }> {
-  if (IMAGE_MIME_TYPES.has(mimeType)) {
-    const input: RosterLlmInput = { kind: 'file', mimeType, bytes };
-    return { result: await extractRosterDuties(input), input, pages: null, redactedLines: 0, attempts: ['file'] };
-  }
-
-  if (mimeType !== 'application/pdf') {
-    throw new RosterImportError('ROSTER_FILE_UNSUPPORTED', `Unsupported type ${mimeType}`, 415);
-  }
-
-  let extracted: { text: string; pages: number };
+async function crewToday(userId: string): Promise<string> {
+  const now = new Date();
   try {
-    extracted = await extractPdfText(bytes, MAX_PDF_PAGES);
-  } catch (error) {
-    if (error instanceof RosterImportError) throw error;
-    throw new RosterImportError('ROSTER_PARSE_INVALID', 'PDF could not be opened');
-  }
-
-  const startedAt = Date.now();
-  const attempts: string[] = [];
-  let lastInvalid: RosterImportError | null = null;
-
-  const tryRead = async (input: RosterLlmInput): Promise<RosterLlmResult | null> => {
-    attempts.push(input.kind);
-    try {
-      return await extractRosterDuties(input);
-    } catch (error) {
-      if (error instanceof RosterImportError && error.code === 'ROSTER_PARSE_INVALID' && Date.now() - startedAt < NEXT_METHOD_BUDGET_MS) {
-        lastInvalid = error;
-        return null;
-      }
-      throw error;
+    const { profiles } = await graphqlAsAdmin<{ profiles: { time_zone: string | null; base_airport_iata: string | null }[] }>(
+      `query RosterProfileZone($userId: uuid!) {
+        profiles(where: { user_id: { _eq: $userId } }, limit: 1) { time_zone base_airport_iata }
+      }`,
+      { userId },
+    );
+    const profile = profiles[0];
+    if (profile?.time_zone) return localDate(now, profile.time_zone);
+    if (profile?.base_airport_iata) {
+      const { airports } = await graphqlAsAdmin<{ airports: { tz: string | null }[] }>(
+        `query RosterAirportZone($code: String!) { airports(where: { iata: { _eq: $code } }, limit: 1) { tz } }`,
+        { code: profile.base_airport_iata },
+      );
+      return localDate(now, airports[0]?.tz);
     }
-  };
-
-  if (extracted.text.replace(/\s/g, '').length >= MIN_TEXT_CHARS) {
-    const { text, redactedLines } = redactRosterText(extracted.text);
-    const input: RosterLlmInput = { kind: 'text', text };
-    const result = await tryRead(input);
-    if (result) return { result, input, pages: extracted.pages, redactedLines, attempts };
+  } catch (error) {
+    log('warn', 'zone_lookup_failed', { reason: error instanceof Error ? error.message : 'unknown' });
   }
-
-  const images = await extractPdfPageImages(bytes, MAX_PDF_PAGES);
-  if (images.length) {
-    const input: RosterLlmInput = { kind: 'images', images: images.map((image) => ({ mimeType: 'image/png', bytes: image })) };
-    const result = await tryRead(input);
-    if (result) return { result, input, pages: extracted.pages, redactedLines: 0, attempts };
-  }
-
-  if (allowRawFiles) {
-    const input: RosterLlmInput = { kind: 'file', mimeType, bytes };
-    const result = await tryRead(input);
-    if (result) return { result, input, pages: extracted.pages, redactedLines: 0, attempts };
-  }
-
-  if (lastInvalid) throw lastInvalid;
-  throw new RosterImportError('ROSTER_TEXT_UNAVAILABLE', 'PDF has no text layer');
+  return localDate(now, null);
 }
 
 /** Roster files are deleted as soon as a parse attempt ends (launch-strat Open Item 4); only confirmed trips are kept. */
@@ -199,8 +152,12 @@ export default async function rosterParse(req: Request, res: Response) {
       throw new RosterImportError('ROSTER_FILE_UNSUPPORTED', `Unsupported type ${mimeType}`, 415);
     }
 
-    const bytes = await downloadFileAsUser(file.id, authorization, MAX_FILE_BYTES);
-    const { result, input, pages, redactedLines, attempts } = await readRoster(bytes, mimeType, config.allowRawFiles);
+    const [bytes, today] = await Promise.all([downloadFileAsUser(file.id, authorization, MAX_FILE_BYTES), crewToday(userId)]);
+    const { result, input, route, pages, redactedLines, attempts, period, periodMoved, periodFlagged } = await readRoster(
+      bytes,
+      mimeType,
+      { allowRawFiles: config.allowRawFiles, today, deadlineAt: startedAt + READ_DEADLINE_MS },
+    );
     const entries = layoversFromExtraction(result.extraction);
     const { homeBase, trips, skippedDuties } = tripsFromExtraction(result.extraction);
 
@@ -209,7 +166,12 @@ export default async function rosterParse(req: Request, res: Response) {
       provider: config.provider,
       model: result.model,
       inputKind: input.kind,
+      route,
       attempts,
+      today,
+      period: period ? `${period.start}..${period.end} (${period.source})` : null,
+      periodMoved,
+      periodFlagged,
       pages,
       redactedLines,
       duties: result.extraction.duties.length,

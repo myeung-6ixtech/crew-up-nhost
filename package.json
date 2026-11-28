@@ -17,6 +17,7 @@
     "test:connections": "node --experimental-strip-types --test scripts/connection-requests.test.mjs",
     "test:digest": "node --experimental-strip-types --test scripts/digest-timing.test.mjs",
     "test:roster": "node --experimental-strip-types --import ./scripts/register-ts-resolve.mjs --test scripts/roster-extraction.test.mjs",
+    "eval:roster": "node --experimental-strip-types --import ./scripts/register-ts-resolve.mjs scripts/roster-eval.mjs",
     "test:onboarding": "node --experimental-strip-types --import ./scripts/register-ts-resolve.mjs --test scripts/onboarding.test.mjs",
     "test:event-pin": "node --experimental-strip-types --import ./scripts/register-ts-resolve.mjs --test scripts/event-pin.test.mjs",
     "test:account-deletion": "node --experimental-strip-types --import ./scripts/register-ts-resolve.mjs --test scripts/account-deletion.test.mjs",

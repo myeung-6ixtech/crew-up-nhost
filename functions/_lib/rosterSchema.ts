@@ -85,9 +85,15 @@ Rules:
 6. Never output a person's name, staff number, hotel, or crew list, even if present. Text shown as [redacted] was removed on purpose; the rest of that row is still valid.
 7. In roster text, " | " separates the printed columns of a table row. Read each row column by column (date, duty, flight, from, to, times). A grid roster may put days across the columns.
 8. Set confidence below 0.8 for anything read from an unclear or ambiguous layout.
-9. If the roster does not print the year, use the year that puts the duty nearest to today's date, which is given with the roster.`;
+9. Before dating any duty, find the period. Look for "planning period", "roster period", "bid period", "schedule period", or a month heading such as "December" or "DEC".
+10. Day numbers belong to the period. A day takes the month before or after only when it falls outside the period's range on the page (a carry-in or carry-out day), or when it is an arrival after midnight (rule 4).
+11. The roster may be for a month after today, such as December when today is still in November. Use today's month only when the period is today's month.
+12. Today's date only supplies a year the roster does not print: use the year that puts the period closest to today. A January period read in December is next year.
+13. If the period is a range, such as "01DEC–31DEC" or a bid period like "28NOV–27DEC", each day number maps to the one date with that day inside the range.
+14. If a roster period is given with the request, it was read from this roster: date every duty inside it, except carry-in or carry-out days the page shows outside it.
+15. If no period is found, take the month from the row itself, such as "03DEC". If a row has only a day number, use the nearest such date on or after today, set confidence below 0.8, and add a warning.`;
 
-export const PARSER_VERSION = 'openrouter-roster-v2';
+export const PARSER_VERSION = 'openrouter-roster-v4';
 
 const FLIGHT_NUMBER = /^[A-Z0-9]{2}\d{1,4}[A-Z]?$/;
 const AIRPORT = /^[A-Z]{3,4}$/;
@@ -176,6 +182,11 @@ function isCompleteLeg(duty: ExtractedDuty): duty is FlightLeg {
 }
 
 const LOW_CONFIDENCE = 0.8;
+
+/** Flights and deadheads complete enough to become a trip: what makes a read worth keeping. */
+export function completeLegCount(extraction: RosterExtraction): number {
+  return extraction.duties.filter(isCompleteLeg).length;
+}
 
 function sortedLegs(extraction: RosterExtraction): FlightLeg[] {
   return extraction.duties

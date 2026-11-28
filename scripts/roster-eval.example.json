@@ -1,0 +1,15 @@
+{
+  "files": {
+    "december-roster.pdf": {
+      "today": "2026-11-20",
+      "legs": [
+        { "flight": "SQ322", "date": "2026-12-03", "from": "SIN", "to": "LHR" },
+        { "flight": "SQ317", "date": "2026-12-05", "from": "LHR", "to": "SIN" }
+      ]
+    },
+    "december-roster-screenshot.png": {
+      "today": "2026-11-20",
+      "legs": [{ "flight": "SQ322", "date": "2026-12-03", "from": "SIN", "to": "LHR" }]
+    }
+  }
+}

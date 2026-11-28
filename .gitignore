@@ -4,3 +4,6 @@
 node_modules
 .DS_Store
 functions/node_modules
+
+# Real rosters for npm run eval:roster (personal data)
+roster-samples/

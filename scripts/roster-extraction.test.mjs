@@ -283,9 +283,13 @@ test('openrouter sends the model list and parses the reply', async (t) => {
   assert.equal(request.url, 'https://openrouter.ai/api/v1/chat/completions');
   assert.equal(request.init.headers.authorization, 'Bearer or-test');
   assert.deepEqual(request.body.models, ['writer/free-text:free', 'vision/free-photo:free']);
-  assert.equal(request.body.max_tokens, 4096);
+  assert.equal(request.body.max_tokens, 12000);
   assert.equal(request.body.provider.data_collection, 'deny');
-  assert.match(request.body.messages[1].content, /^Today's date: \d{4}-\d{2}-\d{2}\n--- ROSTER TEXT ---/);
+  assert.match(request.body.messages[0].content, /planning period/);
+  assert.match(request.body.messages[0].content, /month after today/);
+  assert.match(request.body.messages[1].content, /^Today's date: \d{4}-\d{2}-\d{2} \(the crew member's local date\)\n/);
+  assert.match(request.body.messages[1].content, /planning period/);
+  assert.match(request.body.messages[1].content, /--- ROSTER TEXT ---/);
   assert.equal(result.model, 'writer/free-text:free');
   assert.equal(result.extraction.duties[0].flight_number, 'SQ322');
   assert.equal(result.inputTokens, 800);
@@ -620,4 +624,117 @@ test('openrouter sends roster page images in order', async (t) => {
   assert.match(content[0].text, /page images/);
   assert.equal(content[1].image_url.url, `data:image/png;base64,${Buffer.from('page-1').toString('base64')}`);
   assert.equal(content[2].image_url.url, `data:image/png;base64,${Buffer.from('page-2').toString('base64')}`);
+});
+
+// Roster period: found on the server, given to the model, checked against its dates.
+const { detectRosterPeriod, applyRosterPeriod, localDate } = await import('../functions/_lib/rosterPeriod.ts');
+const { readRoster } = await import('../functions/_lib/rosterReader.ts');
+
+test('the roster period is read from labels, ranges and month headings', () => {
+  const today = '2026-11-20';
+  const period = (text, at = today) => {
+    const found = detectRosterPeriod(text, at);
+    return found && `${found.start}..${found.end} ${found.source}`;
+  };
+  assert.equal(period('CREW ROSTER\nPlanning period 01DEC26 - 31DEC26\n03DEC SQ322 SIN 2330 LHR 0615'), '2026-12-01..2026-12-31 label');
+  assert.equal(period('Bid period: 01-DEC-2026 to 31-DEC-2026'), '2026-12-01..2026-12-31 label');
+  // The value on the row after the label, and a bid period across two months.
+  assert.equal(period('Roster Period\n28NOV - 27DEC\n29NOV SQ322 SIN 2330 LHR 0615'), '2026-11-28..2026-12-27 label');
+  assert.equal(period('Roster for DEC 2026'), '2026-12-01..2026-12-31 label');
+  // No year printed: January read in December is next year.
+  assert.equal(period('Roster period: JAN', '2026-12-10'), '2027-01-01..2027-01-31 label');
+  assert.equal(period('Schedule\n2026-12-01 to 2026-12-31'), '2026-12-01..2026-12-31 range');
+  assert.equal(period('December 2026\n03 | SQ322 | SIN | LHR'), '2026-12-01..2026-12-31 heading');
+  // A leg row is not a period, and a time after the month is not a year.
+  assert.equal(period('03DEC - 04DEC SQ322 SIN 2330 LHR 0615'), null);
+  assert.equal(period('03DEC 2030 SQ322 SIN LHR'), null);
+});
+
+test("today is the crew member's local date, not the UTC one", () => {
+  const justAfterMidnightInSingapore = new Date('2026-11-30T17:00:00Z');
+  assert.equal(localDate(justAfterMidnightInSingapore, 'Asia/Singapore'), '2026-12-01');
+  assert.equal(localDate(justAfterMidnightInSingapore, null), '2026-11-30');
+  assert.equal(localDate(justAfterMidnightInSingapore, 'Not/AZone'), '2026-11-30');
+});
+
+test('legs dated in the wrong month move into the period; carry days are only flagged', () => {
+  const extraction = validateExtraction({
+    home_base: 'SIN',
+    duties: [
+      leg({ scheduled_departure: '2026-11-03T23:30:00+08:00', scheduled_arrival: '2026-11-04T06:15:00+00:00' }),
+      leg({ flight_number: 'SQ318', scheduled_departure: '2026-11-30T23:30:00+08:00', scheduled_arrival: '2026-12-01T06:15:00+00:00' }),
+      leg({ flight_number: 'SQ317', scheduled_departure: '2026-12-10T11:00:00+00:00', scheduled_arrival: '2026-12-11T07:30:00+08:00' }),
+    ],
+    warnings: [],
+  });
+  const { extraction: checked, moved, flagged } = applyRosterPeriod(extraction, { start: '2026-12-01', end: '2026-12-31', source: 'label' });
+  assert.equal(moved, 1);
+  assert.equal(flagged, 1);
+  const [wrongMonth, carryIn, inside] = checked.duties;
+  assert.equal(wrongMonth.departure_local_date, '2026-12-03');
+  assert.equal(wrongMonth.scheduled_departure, '2026-12-03T15:30:00.000Z');
+  assert.equal(wrongMonth.scheduled_arrival, '2026-12-04T06:15:00.000Z');
+  assert.ok(wrongMonth.confidence < 0.8);
+  assert.equal(carryIn.departure_local_date, '2026-11-30');
+  assert.ok(carryIn.confidence < 0.8);
+  assert.deepEqual(inside, extraction.duties[2]);
+  assert.equal(checked.warnings.length, 2);
+});
+
+const decemberRoster = () =>
+  pdfWithRows([
+    'Planning period 01DEC26 - 31DEC26',
+    ...Array.from({ length: 10 }, (_, index) => `${String(index * 3 + 1).padStart(2, '0')}DEC SQ322 SIN 2330 LHR 0615`),
+  ]);
+const replyWith = (duties) =>
+  new Response(JSON.stringify({ model: 'm/one', choices: [{ message: { content: JSON.stringify({ home_base: 'SIN', duties, warnings: [] }) } }] }), {
+    status: 200,
+  });
+const routeOf = (init) => {
+  const content = JSON.parse(init.body).messages[1].content;
+  return typeof content === 'string' ? 'text' : content.some((part) => part.type === 'file') ? 'file' : 'images';
+};
+
+test('a PDF goes as the file first, and an empty read falls through to the text', async (t) => {
+  useOpenRouter();
+  const seen = [];
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    const route = routeOf(init);
+    seen.push({ route, body: JSON.parse(init.body) });
+    return replyWith(route === 'file' ? [] : [leg({ scheduled_departure: '2026-12-03T23:30:00+08:00', scheduled_arrival: '2026-12-04T06:15:00+00:00' })]);
+  });
+  const read = await readRoster(decemberRoster(), 'application/pdf', { allowRawFiles: true, today: '2026-11-20' });
+  assert.deepEqual(read.attempts, ['file', 'text']);
+  assert.equal(read.route, 'text');
+  assert.equal(read.period.start, '2026-12-01');
+  // Both requests carry the crew member's date and the period found in the text.
+  for (const { body } of seen) {
+    const prompt = JSON.stringify(body.messages[1].content);
+    assert.match(prompt, /Today's date: 2026-11-20/);
+    assert.match(prompt, /Roster period printed on this roster: 2026-12-01 to 2026-12-31/);
+  }
+});
+
+test('a refused file read falls through to the redacted text', async (t) => {
+  useOpenRouter();
+  t.mock.method(globalThis, 'fetch', async (_url, init) =>
+    routeOf(init) === 'file'
+      ? new Response(JSON.stringify({ error: { code: 403, message: 'Flagged' } }), { status: 403 })
+      : replyWith([leg({ scheduled_departure: '2026-12-03T23:30:00+08:00', scheduled_arrival: '2026-12-04T06:15:00+00:00' })]),
+  );
+  const read = await readRoster(decemberRoster(), 'application/pdf', { allowRawFiles: true, today: '2026-11-20' });
+  assert.deepEqual(read.attempts, ['file', 'text']);
+});
+
+test('without raw files the PDF goes as text, and a month the model got wrong is corrected', async (t) => {
+  useOpenRouter();
+  const routes = [];
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    routes.push(routeOf(init));
+    return replyWith([leg({ scheduled_departure: '2026-11-03T23:30:00+08:00', scheduled_arrival: '2026-11-04T06:15:00+00:00' })]);
+  });
+  const read = await readRoster(decemberRoster(), 'application/pdf', { allowRawFiles: false, today: '2026-11-20' });
+  assert.deepEqual(routes, ['text']);
+  assert.equal(read.periodMoved, 1);
+  assert.equal(read.result.extraction.duties[0].departure_local_date, '2026-12-03');
 });
