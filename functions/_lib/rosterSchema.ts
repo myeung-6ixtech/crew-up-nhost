@@ -8,6 +8,7 @@ export interface ExtractedDuty {
   flight_number: string | null;
   departure_airport: string | null;
   arrival_airport: string | null;
+  /** Not asked of the model (fewer tokens to write): filled from the airports table by the server. */
   arrival_city: string | null;
   scheduled_departure: string | null;
   scheduled_arrival: string | null;
@@ -46,7 +47,6 @@ export const ROSTER_EXTRACTION_SCHEMA = {
           },
           departure_airport: { type: ['string', 'null'], description: 'IATA code, e.g. SIN.' },
           arrival_airport: { type: ['string', 'null'], description: 'IATA code, e.g. LHR.' },
-          arrival_city: { type: ['string', 'null'], description: 'City name of the arrival airport.' },
           scheduled_departure: {
             type: ['string', 'null'],
             description: 'ISO 8601 with explicit UTC offset, e.g. 2026-10-03T08:15:00+08:00.',
@@ -62,7 +62,6 @@ export const ROSTER_EXTRACTION_SCHEMA = {
           'flight_number',
           'departure_airport',
           'arrival_airport',
-          'arrival_city',
           'scheduled_departure',
           'scheduled_arrival',
           'confidence',
@@ -93,7 +92,7 @@ Rules:
 14. If a roster period is given with the request, it was read from this roster: date every duty inside it, except carry-in or carry-out days the page shows outside it.
 15. If no period is found, take the month from the row itself, such as "03DEC". If a row has only a day number, use the nearest such date on or after today, set confidence below 0.8, and add a warning.`;
 
-export const PARSER_VERSION = 'openrouter-roster-v4';
+export const PARSER_VERSION = 'openrouter-roster-v5';
 
 const FLIGHT_NUMBER = /^[A-Z0-9]{2}\d{1,4}[A-Z]?$/;
 const AIRPORT = /^[A-Z]{3,4}$/;

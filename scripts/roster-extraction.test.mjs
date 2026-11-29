@@ -771,3 +771,61 @@ test('a file read that runs out of time falls through to the text', async (t) =>
   assert.deepEqual(read.attempts, ['file', 'text']);
   assert.equal(read.route, 'text');
 });
+
+const { textGroups } = await import('../functions/_lib/rosterReader.ts');
+const { ROSTER_EXTRACTION_SCHEMA } = await import('../functions/_lib/rosterSchema.ts');
+
+test('requests keep thinking low, prefer fast hosts, and do not ask the model for city names', async (t) => {
+  useOpenRouter();
+  let body;
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    body = JSON.parse(init.body);
+    return replyWith([leg({})]);
+  });
+  await extractRosterDuties({ kind: 'text', text: 'x' });
+  assert.deepEqual(body.reasoning, { effort: 'low', exclude: true });
+  assert.deepEqual(body.provider, { data_collection: 'deny', sort: 'throughput' });
+  assert.equal('arrival_city' in ROSTER_EXTRACTION_SCHEMA.properties.duties.items.properties, false);
+  assert.equal(ROSTER_EXTRACTION_SCHEMA.properties.duties.items.required.includes('arrival_city'), false);
+});
+
+test('the file and text reads race; the first with flights wins and the other is cancelled', async (t) => {
+  useOpenRouter();
+  let fileCancelled = false;
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    if (routeOf(init) === 'file') {
+      init.signal.addEventListener('abort', () => (fileCancelled = true));
+      return stalledReply(init);
+    }
+    return replyWith([leg({ scheduled_departure: '2026-12-03T23:30:00+08:00', scheduled_arrival: '2026-12-04T06:15:00+00:00' })]);
+  });
+  const startedAt = Date.now();
+  const read = await readRoster(decemberRoster(), 'application/pdf', { allowRawFiles: true, today: '2026-11-20' });
+  assert.equal(read.route, 'text');
+  assert.deepEqual(read.attempts, ['file', 'text']);
+  assert.ok(Date.now() - startedAt < 2_000, 'did not wait for the slow file read');
+  assert.equal(fileCancelled, true);
+});
+
+test('long rosters go as at most four page groups, each later group carrying the page 1 header', () => {
+  const pages = Array.from({ length: 6 }, (_, index) => (index === 0 ? 'ROSTER DEC 2026\nPlanning period 01DEC26 - 31DEC26\n01DEC SQ322' : `${index + 1}DEC SQ32${index}`));
+  const groups = textGroups(pages);
+  assert.equal(groups.length, 3);
+  assert.ok(groups[0].startsWith('ROSTER DEC 2026'));
+  assert.ok(groups[1].startsWith('ROSTER DEC 2026\nPlanning period 01DEC26 - 31DEC26'));
+  assert.match(groups[1], /\[roster continues\]\n3DEC SQ322\n\n4DEC SQ323/);
+  assert.deepEqual(textGroups(['only page']), ['only page']);
+});
+
+test('when neither read finds flights, a timeout wins over a refusal so the app retries', async (t) => {
+  useOpenRouter();
+  process.env.ROSTER_LLM_ATTEMPT_TIMEOUT_MS = '50';
+  t.after(() => delete process.env.ROSTER_LLM_ATTEMPT_TIMEOUT_MS);
+  t.mock.method(globalThis, 'fetch', async (_url, init) =>
+    routeOf(init) === 'file' ? new Response(JSON.stringify({ error: { code: 403, message: 'Flagged' } }), { status: 403 }) : stalledReply(init),
+  );
+  await assert.rejects(readRoster(decemberRoster(), 'application/pdf', { allowRawFiles: true, today: '2026-11-20', routes: ['file', 'text'] }), {
+    code: 'ROSTER_PARSER_TIMEOUT',
+    retryable: true,
+  });
+});

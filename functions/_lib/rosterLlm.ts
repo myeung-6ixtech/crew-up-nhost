@@ -9,10 +9,10 @@ import type { RosterPeriod } from './rosterPeriod.js';
 
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
 /**
- * One provider attempt. The app owns retries (backoff, a 60s budget, Cancel), so each attempt must end well inside
- * that budget and under the parseRoster action timeout. ROSTER_LLM_ATTEMPT_TIMEOUT_MS overrides it.
+ * One provider attempt. The app owns retries (backoff, a 60s budget, Cancel), so an attempt leaves room for a second
+ * model inside the read's deadline. ROSTER_LLM_ATTEMPT_TIMEOUT_MS overrides it.
  */
-const DEFAULT_ATTEMPT_TIMEOUT_MS = 45_000;
+const DEFAULT_ATTEMPT_TIMEOUT_MS = 30_000;
 /** Hasura actions drop 5xx bodies, so the app never sees the error code. 422 still carries it. */
 const FORWARDED_ERROR = 422;
 /**
@@ -21,9 +21,9 @@ const FORWARDED_ERROR = 422;
  */
 const MAX_OUTPUT_TOKENS = 12_000;
 /** A model after the first is only tried while at least this long is left before the read's deadline. */
-const MIN_ATTEMPT_MS = 15_000;
-/** Without a deadline from the caller, one call may run this long in all (inside the 90s action timeout). */
-const DEFAULT_READ_MS = 85_000;
+const MIN_ATTEMPT_MS = 12_000;
+/** Without a deadline from the caller, one call may run this long in all (inside the app's 60s read budget). */
+const DEFAULT_READ_MS = 50_000;
 
 /** What the read knows beyond the file: the crew member's date, the period printed on the roster, the deadline. */
 export interface RosterReadContext {
@@ -33,6 +33,8 @@ export interface RosterReadContext {
   period?: RosterPeriod | null;
   /** Epoch ms after which no attempt may still be running. */
   deadlineAt?: number;
+  /** Cancels the call, e.g. when another route already won the race. */
+  signal?: AbortSignal;
 }
 
 export type RosterLlmInput =
@@ -137,7 +139,12 @@ function openRouterBody(models: string[], input: RosterLlmInput, context: Roster
       { role: 'system', content: ROSTER_EXTRACTION_INSTRUCTIONS },
       { role: 'user', content: openRouterContent(input, context) },
     ],
-    provider: { data_collection: 'deny' },
+    // Hosts that keep no inputs, fastest first. require_parameters is left off: it would drop a model that cannot take
+    // `reasoning` (gpt-4.1-mini) instead of letting it ignore the setting.
+    provider: { data_collection: 'deny', sort: 'throughput' },
+    // Reading a roster needs little thought. Unbounded thinking made the same file fast one time and time out the
+    // next, and its tokens count against max_tokens. `exclude` keeps the thinking out of the reply.
+    reasoning: { effort: 'low', exclude: true },
     max_tokens: MAX_OUTPUT_TOKENS,
     response_format: {
       type: 'json_schema',
@@ -172,9 +179,18 @@ type ProviderReply = { ok: boolean; status: number; retryAfter: string | null; b
  * while the model writes, so a timeout that stopped at the headers left the real wait unbounded. The timer runs
  * until the last byte. A timeout or a dropped connection comes back as a retryable roster error.
  */
-async function callOnce(url: string, headers: Record<string, string>, body: unknown, label: string, timeoutMs: number): Promise<ProviderReply> {
+async function callOnce(
+  url: string,
+  headers: Record<string, string>,
+  body: unknown,
+  label: string,
+  timeoutMs: number,
+  cancel?: AbortSignal,
+): Promise<ProviderReply> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onCancel = () => controller.abort();
+  cancel?.addEventListener('abort', onCancel, { once: true });
   try {
     const response = await fetch(url, {
       method: 'POST',
@@ -185,12 +201,16 @@ async function callOnce(url: string, headers: Record<string, string>, body: unkn
     const text = await response.text();
     return { ok: response.ok, status: response.status, retryAfter: response.headers.get('retry-after'), body: text };
   } catch (error) {
+    if (cancel?.aborted) {
+      throw new RosterImportError('ROSTER_PARSER_TIMEOUT', `${label} request cancelled`, FORWARDED_ERROR, { retryable: true });
+    }
     if (error instanceof Error && (error.name === 'AbortError' || controller.signal.aborted)) {
       throw new RosterImportError('ROSTER_PARSER_TIMEOUT', `${label} request timed out`, FORWARDED_ERROR, { retryable: true, providerStatus: 408 });
     }
     throw new RosterImportError('ROSTER_PARSER_TIMEOUT', `${label} connection failed`, FORWARDED_ERROR, { retryable: true });
   } finally {
     clearTimeout(timer);
+    cancel?.removeEventListener('abort', onCancel);
   }
 }
 
@@ -342,6 +362,7 @@ async function extractWithOpenRouter(
   let lastError: RosterImportError | null = null;
 
   for (let index = 0; index < models.length; index += 1) {
+    if (context.signal?.aborted) break;
     const remaining = deadlineAt - Date.now();
     if (index > 0 && remaining < MIN_ATTEMPT_MS) break;
     if (remaining <= 0) {
@@ -355,6 +376,7 @@ async function extractWithOpenRouter(
       openRouterBody(chain, input, context),
       'OpenRouter',
       Math.min(attemptTimeoutMs(), remaining),
+      context.signal,
     );
     if (!response.ok) {
       const failure = providerFailure(response, 'OpenRouter', model);

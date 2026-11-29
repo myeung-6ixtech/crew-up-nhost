@@ -59,7 +59,7 @@ export function itemsToLines(items: PositionedText[]): string[] {
 export async function extractPdfText(
   bytes: Buffer,
   maxPages: number,
-): Promise<{ text: string; pages: number }> {
+): Promise<{ text: string; pages: number; pageTexts: string[] }> {
   const pdf = await getDocumentProxy(new Uint8Array(bytes));
 
   if (pdf.numPages > maxPages) {
@@ -79,7 +79,7 @@ export async function extractPdfText(
     pages.push(itemsToLines(items).join('\n'));
   }
 
-  return { text: pages.join('\n\n'), pages: pdf.numPages };
+  return { text: pages.join('\n\n'), pages: pdf.numPages, pageTexts: pages };
 }
 
 /** Longest edge of a page image sent to the model. Keeps a scan readable without a huge request. */

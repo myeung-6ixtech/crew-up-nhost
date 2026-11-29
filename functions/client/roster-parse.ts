@@ -5,7 +5,7 @@ import { RosterImportError } from '../_lib/rosterErrors.js';
 import { rosterLlmConfig } from '../_lib/rosterLlm.js';
 import { localDate } from '../_lib/rosterPeriod.js';
 import { IMAGE_MIME_TYPES, readRoster } from '../_lib/rosterReader.js';
-import { PARSER_VERSION, layoversFromExtraction, tripsFromExtraction } from '../_lib/rosterSchema.js';
+import { PARSER_VERSION, layoversFromExtraction, tripsFromExtraction, type RosterExtraction } from '../_lib/rosterSchema.js';
 import { hasCurrentRosterConsent } from '../_lib/rosterConsent.js';
 import { deleteFileAsAdmin, downloadFileAsUser } from '../_lib/storage.js';
 
@@ -25,8 +25,11 @@ interface StorageFileRow {
 }
 
 const MAX_FILE_BYTES = 10 * 1024 * 1024;
-/** The parseRoster action times out at 90s. Counted from the start of the request, download included. */
-const READ_DEADLINE_MS = 80_000;
+/**
+ * The app gives a whole read 60s, upload included, and the action times out at 90s. The function answers within this,
+ * counted from the start of the request, so the app always gets an answer it can act on before it gives up.
+ */
+const READ_DEADLINE_MS = 50_000;
 
 function log(level: 'info' | 'warn' | 'error', event: string, details: Record<string, unknown> = {}) {
   console[level](JSON.stringify({ scope: 'client/roster-parse', event, ...details }));
@@ -88,6 +91,25 @@ async function crewToday(userId: string): Promise<string> {
     log('warn', 'zone_lookup_failed', { reason: error instanceof Error ? error.message : 'unknown' });
   }
   return localDate(now, null);
+}
+
+/** Arrival city names from the airports table: the model no longer writes them (fewer tokens, faster replies). */
+async function fillArrivalCities(extraction: RosterExtraction): Promise<void> {
+  const codes = [...new Set(extraction.duties.map((duty) => duty.arrival_airport).filter((code): code is string => Boolean(code)))];
+  if (!codes.length) return;
+  try {
+    const { airports } = await graphqlAsAdmin<{ airports: { iata: string; city: string | null }[] }>(
+      `query RosterArrivalCities($codes: [String!]!) { airports(where: { iata: { _in: $codes } }) { iata city } }`,
+      { codes },
+    );
+    const cities = new Map(airports.map((airport) => [airport.iata, airport.city]));
+    for (const duty of extraction.duties) {
+      if (!duty.arrival_city && duty.arrival_airport) duty.arrival_city = cities.get(duty.arrival_airport) ?? null;
+    }
+  } catch (error) {
+    // Layovers fall back to the airport code.
+    log('warn', 'city_lookup_failed', { reason: error instanceof Error ? error.message : 'unknown' });
+  }
 }
 
 /** Roster files are deleted as soon as a parse attempt ends (launch-strat Open Item 4); only confirmed trips are kept. */
@@ -153,11 +175,12 @@ export default async function rosterParse(req: Request, res: Response) {
     }
 
     const [bytes, today] = await Promise.all([downloadFileAsUser(file.id, authorization, MAX_FILE_BYTES), crewToday(userId)]);
-    const { result, input, route, pages, redactedLines, attempts, period, periodMoved, periodFlagged } = await readRoster(
+    const { result, input, route, pages, redactedLines, attempts, textRequests, period, periodMoved, periodFlagged } = await readRoster(
       bytes,
       mimeType,
       { allowRawFiles: config.allowRawFiles, today, deadlineAt: startedAt + READ_DEADLINE_MS },
     );
+    await fillArrivalCities(result.extraction);
     const entries = layoversFromExtraction(result.extraction);
     const { homeBase, trips, skippedDuties } = tripsFromExtraction(result.extraction);
 
@@ -168,6 +191,7 @@ export default async function rosterParse(req: Request, res: Response) {
       inputKind: input.kind,
       route,
       attempts,
+      textRequests,
       today,
       period: period ? `${period.start}..${period.end} (${period.source})` : null,
       periodMoved,
